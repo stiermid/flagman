@@ -15,6 +15,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  release-meta:
+    name: Inspect release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is_release: ${{ steps.tag.outputs.is_release }}
+      major: ${{ steps.tag.outputs.major }}
+    steps:
+      - name: Parse release tag
+        id: tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" =~ ^refs/tags/v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "major=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "major=" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -67,8 +89,8 @@ jobs:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, release-meta]
+    if: needs.release-meta.outputs.is_release == 'true'
     environment: pypi
     permissions:
       id-token: write
@@ -81,3 +103,69 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  retag:
+    name: Move floating major tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [build, release-meta, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    permissions:
+      contents: write
+    concurrency:
+      group: floating-major-tag-${{ github.repository }}-${{ needs.release-meta.outputs.major }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Update major version tag
+        env:
+          TAG: ${{ github.ref_name }}
+          MAJOR: ${{ needs.release-meta.outputs.major }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          target="v${MAJOR}"
+          commit="$(git rev-parse HEAD)"
+          old_ref=""
+
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$target" >/dev/null
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              git fetch --force origin "refs/tags/$target:refs/tags/$target"
+              old_ref="$(git rev-parse "refs/tags/$target")"
+              old="$(git rev-parse "refs/tags/$target^{commit}")"
+              if [ "$old" = "$commit" ]; then
+                echo "$target already points to $commit"
+                exit 0
+              fi
+              if ! git merge-base --is-ancestor "$old" "$commit"; then
+                if git merge-base --is-ancestor "$commit" "$old"; then
+                  echo "$target already points to a newer commit; not moving it backwards"
+                  exit 0
+                fi
+                echo "Refusing to move $target: $old and $commit have diverged"
+                exit 1
+              fi
+              ;;
+            2)
+              ;;
+            *)
+              echo "Failed to query remote tag $target (exit $status)" >&2
+              exit "$status"
+              ;;
+          esac
+
+          git tag -f -a "$target" -m "Update $target to $TAG" "$commit"
+          if [ -n "$old_ref" ]; then
+            git push --force-with-lease="refs/tags/$target:$old_ref" origin "refs/tags/$target"
+          else
+            git push --force-with-lease="refs/tags/$target:" origin "refs/tags/$target"
+          fi

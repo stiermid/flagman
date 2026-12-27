@@ -55,7 +55,9 @@ authentication, or check errors exit non-zero.
 
 `@v1` follows a stable contract: workflow inputs, secrets, and config file
 formats remain backward compatible within v1. Breaking changes use a new major
-version. Pin to a full commit SHA for immutable references.
+version. Releases are tagged `vMAJOR.MINOR.PATCH`, and the `v1` tag moves
+automatically to the latest `v1.x.y` release tag. Pin to a full commit SHA for
+immutable references.
 
 ## License
 
